@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 import 'package:camera/camera.dart';
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, kIsWeb, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
@@ -62,6 +64,16 @@ class ScanReport {
         modelName = null;
 }
 
+class ScanHistoryEntry {
+  final Uint8List photoBytes;
+  final String itemName;
+
+  const ScanHistoryEntry({
+    required this.photoBytes,
+    required this.itemName,
+  });
+}
+
 class FigmaScanPage extends StatefulWidget {
   const FigmaScanPage({super.key});
 
@@ -76,6 +88,7 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
   bool _cameraUnavailable = false;
   Uint8List? _capturedBytes;
   ScanReport? _report;
+  final List<ScanHistoryEntry> _scanHistory = [];
 
   static const Color _sheetDark = Color(0xFF1A2525);
   static const Color _cardLight = Color(0xFFECEFED);
@@ -85,10 +98,14 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
 
   // Backend started via: .\.venv\Scripts\python.exe scripts/serve_images.py
   // Check /docs/frontend-contract.md if the route path differs from /predict.
-  static const String _apiBaseUrl = String.fromEnvironment(
-    'TRASHVISION_API_BASE_URL',
-    defaultValue: 'http://127.0.0.1:8000',
-  );
+  static String get _apiBaseUrl {
+    const configuredUrl = String.fromEnvironment('TRASHVISION_API_BASE_URL');
+    if (configuredUrl.isNotEmpty) return configuredUrl;
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.android) {
+      return 'http://10.0.2.2:8000';
+    }
+    return 'http://127.0.0.1:8000';
+  }
   static String get _scanEndpoint =>
       '${_apiBaseUrl.replaceAll(RegExp(r'/+$'), '')}/predict';
   static const String _multipartFieldName = 'file';
@@ -130,7 +147,12 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
 
       final previous = _controller;
       _controller = null;
-      await previous?.dispose();
+      if (previous != null) {
+        if (mounted) {
+          setState(() {});
+        }
+        await previous.dispose();
+      }
 
       final controller = CameraController(
         _cameras.first,
@@ -244,12 +266,22 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
     try {
       final XFile shot = await controller.takePicture();
       final Uint8List bytes = await shot.readAsBytes();
-      final ScanReport result = await _runItemScan(shot, bytes);
+      final resultFuture = _runItemScan(shot, bytes);
+      await _initCamera(forceReinit: true);
+      final ScanReport result = await resultFuture;
 
       if (!mounted) return;
       setState(() {
         _capturedBytes = bytes;
         _report = result;
+        _scanHistory.insert(
+          0,
+          ScanHistoryEntry(
+            photoBytes: bytes,
+            itemName:
+                result.itemDetected ? result.itemName : 'Unidentified item',
+          ),
+        );
       });
     } finally {
       if (mounted) {
@@ -266,9 +298,7 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
       _report = null;
       _isScanning = false;
     });
-    if (_controller == null || !_controller!.value.isInitialized) {
-      await _initCamera(forceReinit: true);
-    }
+    await _initCamera(forceReinit: true);
   }
 
   @override
@@ -282,7 +312,7 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
     final controller = _controller;
     final bool showReport = _report != null;
 
-    if (_cameraUnavailable) {
+    if (_cameraUnavailable && !showReport) {
       return const Scaffold(
         backgroundColor: Colors.black,
         body: Center(
@@ -311,6 +341,7 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
 
     return Scaffold(
       backgroundColor: showReport ? _sheetDark : Colors.black,
+      drawer: _buildHistoryDrawer(),
       body: LayoutBuilder(
         builder: (context, constraints) {
           final bool isWide = constraints.maxWidth > 600;
@@ -329,6 +360,105 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
     );
   }
 
+  Widget _buildHistoryDrawer() {
+    return Drawer(
+      backgroundColor: _sheetDark,
+      child: SafeArea(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    'Scan History',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${_scanHistory.length} ${_scanHistory.length == 1 ? 'scan' : 'scans'}',
+                    style: const TextStyle(color: Colors.white60),
+                  ),
+                ],
+              ),
+            ),
+            const Divider(color: Colors.white24, height: 1),
+            Expanded(
+              child: _scanHistory.isEmpty
+                  ? const Center(
+                      child: Padding(
+                        padding: EdgeInsets.all(24),
+                        child: Text(
+                          'Your scanned items will appear here.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: Colors.white60),
+                        ),
+                      ),
+                    )
+                  : ListView.separated(
+                      padding: const EdgeInsets.all(12),
+                      itemCount: _scanHistory.length,
+                      separatorBuilder: (context, index) =>
+                          const SizedBox(height: 8),
+                      itemBuilder: (context, index) {
+                        final entry = _scanHistory[index];
+                        return Container(
+                          padding: const EdgeInsets.all(8),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.08),
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Row(
+                            children: [
+                              ClipRRect(
+                                borderRadius: BorderRadius.circular(8),
+                                child: Image.memory(
+                                  entry.photoBytes,
+                                  width: 56,
+                                  height: 56,
+                                  fit: BoxFit.cover,
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  entry.itemName,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              IconButton(
+                                onPressed: () {
+                                  setState(() {
+                                    _scanHistory.removeAt(index);
+                                  });
+                                },
+                                icon: const Icon(Icons.delete_outline_rounded),
+                                color: Colors.white70,
+                                tooltip: 'Delete scan',
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   Widget _buildLiveScanView(
     BoxConstraints constraints,
     bool isWide,
@@ -343,6 +473,21 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
     return Stack(
       alignment: Alignment.center,
       children: [
+        Positioned(
+          top: 16,
+          right: 16,
+          child: Builder(
+            builder: (context) => IconButton.filledTonal(
+              onPressed: Scaffold.of(context).openDrawer,
+              icon: const Icon(Icons.history_rounded),
+              style: IconButton.styleFrom(
+                backgroundColor: Colors.white,
+                foregroundColor: _sheetDark,
+              ),
+              tooltip: 'Scan history',
+            ),
+          ),
+        ),
         Center(
           child: SizedBox(
             width: constraints.maxWidth,
@@ -482,6 +627,14 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
   ) {
     final double photoHeight =
         isWide ? constraints.maxHeight * 0.42 : constraints.maxHeight * 0.44;
+    final controller = _controller;
+    final double cameraAspectRatio =
+        controller != null && controller.value.isInitialized
+            ? (controller.value.previewSize != null
+                ? controller.value.previewSize!.width /
+                    controller.value.previewSize!.height
+                : controller.value.aspectRatio)
+            : 16 / 9;
 
     return Column(
       children: [
@@ -491,7 +644,16 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              if (_capturedBytes != null)
+              if (controller != null && controller.value.isInitialized)
+                FittedBox(
+                  fit: BoxFit.cover,
+                  child: SizedBox(
+                    width: constraints.maxWidth,
+                    height: constraints.maxWidth / cameraAspectRatio,
+                    child: CameraPreview(controller),
+                  ),
+                )
+              else if (_capturedBytes != null)
                 Image.memory(_capturedBytes!, fit: BoxFit.cover),
               Positioned(
                 top: 16,
@@ -499,7 +661,26 @@ class _FigmaScanPageState extends State<FigmaScanPage> {
                 child: IconButton.filledTonal(
                   onPressed: _resetToCamera,
                   icon: const Icon(Icons.arrow_back_rounded),
+                  style: IconButton.styleFrom(
+                    backgroundColor: Colors.white,
+                    foregroundColor: _sheetDark,
+                  ),
                   tooltip: 'Scan again',
+                ),
+              ),
+              Positioned(
+                top: 16,
+                right: 16,
+                child: Builder(
+                  builder: (context) => IconButton.filledTonal(
+                    onPressed: Scaffold.of(context).openDrawer,
+                    icon: const Icon(Icons.history_rounded),
+                    style: IconButton.styleFrom(
+                      backgroundColor: Colors.white,
+                      foregroundColor: _sheetDark,
+                    ),
+                    tooltip: 'Scan history',
+                  ),
                 ),
               ),
             ],
